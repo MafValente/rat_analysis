@@ -1,0 +1,219 @@
+"""Forecast remaining training sessions from configurable requirements."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import date
+
+import numpy as np
+import pandas as pd
+
+
+DEFAULT_TRAINING_REQUIREMENTS = {
+    "type1_level16": {
+        "label": "type 1 at level 16",
+        "session_type": 1,
+        "minimum_training_level": 16,
+        "required_sessions": 20,
+    },
+    "type2": {
+        "label": "type 2",
+        "session_type": 2,
+        "minimum_training_level": None,
+        "required_sessions": 20,
+    },
+    "type23": {
+        "label": "type 23",
+        "session_type": 23,
+        "minimum_training_level": None,
+        "required_sessions": 20,
+    },
+}
+
+
+def portuguese_public_holidays(
+    years,
+    *,
+    include_christmas_shutdown: bool = True,
+) -> list[pd.Timestamp]:
+    """Return Portuguese holidays and the configured Christmas shutdown.
+
+    National holidays are included, but not municipal holidays.  When enabled,
+    the Christmas shutdown runs from the Monday before Christmas through
+    New Year's Day.  The first weekday after New Year's Day is available for
+    training; for the current training year, training resumes on 4 January
+    2027.
+    """
+    try:
+        from dateutil.easter import easter
+    except ImportError as exc:  # pragma: no cover - dateutil is a pandas dependency
+        raise ImportError("Portuguese holiday dates require python-dateutil") from exc
+
+    holidays = []
+    for year in sorted({int(year) for year in years}):
+        easter_day = pd.Timestamp(easter(year))
+        holidays.extend(
+            [
+                pd.Timestamp(date(year, 1, 1)),
+                easter_day - pd.Timedelta(days=2),  # Good Friday
+                easter_day,
+                pd.Timestamp(date(year, 4, 25)),
+                pd.Timestamp(date(year, 5, 1)),
+                easter_day + pd.Timedelta(days=60),  # Corpus Christi
+                pd.Timestamp(date(year, 6, 10)),
+                pd.Timestamp(date(year, 8, 15)),
+                pd.Timestamp(date(year, 10, 5)),
+                pd.Timestamp(date(year, 11, 1)),
+                pd.Timestamp(date(year, 12, 1)),
+                pd.Timestamp(date(year, 12, 8)),
+                pd.Timestamp(date(year, 12, 25)),
+            ]
+        )
+        if include_christmas_shutdown:
+            shutdown_start = pd.Timestamp(date(year, 12, 25)) - pd.Timedelta(
+                days=(pd.Timestamp(date(year, 12, 25)).weekday())
+            )
+            new_year = pd.Timestamp(date(year + 1, 1, 1))
+            shutdown_end = new_year
+            holidays.extend(pd.date_range(shutdown_start, shutdown_end, freq="D"))
+    return holidays
+
+
+def _working_day_after(date, working_days: int, holiday_dates=None):
+    if pd.isna(date):
+        return pd.NaT
+    offset = (
+        pd.offsets.CustomBusinessDay(holidays=holiday_dates)
+        if holiday_dates is not None
+        else pd.offsets.BDay()
+    )
+    return pd.Timestamp(date).normalize() + int(working_days) * offset
+
+
+def _session_summary(df: pd.DataFrame) -> pd.DataFrame:
+    required = {"animal", "session", "session_type", "training_level"}
+    missing = required.difference(df.columns)
+    if missing:
+        raise KeyError(f"Training forecast requires columns: {sorted(missing)}")
+
+    work = df.copy()
+    work["animal"] = work["animal"].astype(str).str.strip()
+    work["session_num"] = pd.to_numeric(work["session"], errors="coerce")
+    work["session_type_num"] = pd.to_numeric(work["session_type"], errors="coerce")
+    work["training_level_num"] = pd.to_numeric(work["training_level"], errors="coerce")
+
+    date_col = next(
+        (column for column in ("source_date", "session_date", "date") if column in work.columns),
+        None,
+    )
+    if date_col is None:
+        work["session_date"] = pd.NaT
+    else:
+        work["session_date"] = pd.to_datetime(
+            work[date_col], errors="coerce", format="mixed"
+        ).dt.normalize()
+
+    work = work.dropna(subset=["animal", "session_num"])
+    return (
+        work.groupby(["animal", "session_num"], as_index=False)
+        .agg(
+            session_type_num=("session_type_num", "first"),
+            max_training_level=("training_level_num", "max"),
+            session_date=("session_date", "min"),
+        )
+    )
+
+
+def forecast_training_completion(
+    df: pd.DataFrame,
+    requirements: Mapping[str, Mapping] | None = None,
+    holiday_dates=None,
+    as_of_date=None,
+) -> pd.DataFrame:
+    """Return per-animal progress and forecasted training milestones.
+
+    Requirements are evaluated in dictionary order. Each requirement must
+    contain ``session_type`` and ``required_sessions``; an optional
+    ``minimum_training_level`` restricts which sessions count. Forecast dates
+    are anchored at the later of the last observed session date and
+    ``as_of_date`` (today by default), so missing days are not treated as
+    completed training sessions.
+    """
+    requirements = requirements or DEFAULT_TRAINING_REQUIREMENTS
+    if not requirements:
+        raise ValueError("At least one training requirement is needed.")
+
+    sessions = _session_summary(df)
+    rows = []
+    for animal, animal_sessions in sessions.groupby("animal", sort=True):
+        animal_sessions = animal_sessions.sort_values("session_num")
+        current_session = int(animal_sessions["session_num"].max())
+        observed_date = animal_sessions["session_date"].dropna().max()
+        requested_as_of = (
+            pd.Timestamp(as_of_date).normalize()
+            if as_of_date is not None
+            else pd.Timestamp.now().normalize()
+        )
+        if pd.isna(observed_date):
+            forecast_date = requested_as_of
+        else:
+            forecast_date = max(pd.Timestamp(observed_date).normalize(), requested_as_of)
+        row = {
+            "animal": animal,
+            "current_session": current_session,
+            "current_date": observed_date,
+            "forecast_as_of_date": forecast_date,
+        }
+        remaining_total = 0
+        completed_before = 0
+
+        for key, requirement in requirements.items():
+            session_type = float(requirement["session_type"])
+            minimum_level = requirement.get("minimum_training_level")
+            required = int(requirement["required_sessions"])
+
+            mask = animal_sessions["session_type_num"].eq(session_type)
+            if minimum_level is not None:
+                mask &= animal_sessions["max_training_level"].ge(float(minimum_level))
+
+            matching_sessions = animal_sessions.loc[mask].sort_values("session_num")
+            completed = int(len(matching_sessions))
+            remaining = max(required - completed, 0)
+            row[f"{key}_completed"] = completed
+            row[f"{key}_required"] = required
+            row[f"{key}_remaining"] = remaining
+
+            if completed >= required:
+                milestone = matching_sessions.iloc[required - 1]
+                row[f"{key}_start_session"] = pd.NA
+                row[f"{key}_complete_session"] = int(milestone["session_num"])
+                row[f"{key}_start_date"] = pd.NaT
+                row[f"{key}_complete_date"] = milestone["session_date"]
+            else:
+                start_session = current_session + completed_before + 1
+                end_session = start_session + remaining - 1
+                row[f"{key}_start_session"] = start_session
+                row[f"{key}_complete_session"] = end_session
+                row[f"{key}_start_date"] = _working_day_after(
+                    forecast_date, completed_before + 1, holiday_dates
+                )
+                row[f"{key}_complete_date"] = _working_day_after(
+                    forecast_date, completed_before + remaining, holiday_dates
+                )
+
+            completed_before += remaining
+            remaining_total += remaining
+
+        row["remaining_sessions_total"] = remaining_total
+        row["predicted_last_training_session"] = current_session + remaining_total
+        row["predicted_last_training_date"] = _working_day_after(
+            forecast_date, remaining_total, holiday_dates
+        )
+        row["predicted_last_training_day"] = (
+            "Complete"
+            if remaining_total == 0
+            else row["predicted_last_training_date"]
+        )
+        rows.append(row)
+
+    return pd.DataFrame(rows)
