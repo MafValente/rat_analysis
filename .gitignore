@@ -2,6 +2,8 @@ DataFiles/
 DataFiles/
 GroupComparison/_cache/
 .matplotlib/
+.mplcache/
+.pdfcheck/
 .ipynb_checkpoints/
 outputs/
 __pycache__/
