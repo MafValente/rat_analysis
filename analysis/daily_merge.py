@@ -503,6 +503,27 @@ def _merge_single_rat_session_files(
         print("No CSV files found in the directory.")
         return
 
+    # Empty daily exports cannot provide columns and would otherwise fail when
+    # selected as the reference file below.  Keep them in place, report them,
+    # and exclude them from this merge only.
+    nonempty_files = []
+    for file in all_files:
+        filepath = os.path.join(input_dir, file)
+        try:
+            file_size = os.path.getsize(filepath)
+        except OSError as exc:
+            print(f"⚠️ Skipping {file}: could not inspect file ({exc})")
+            continue
+        if file_size == 0:
+            print(f"⚠️ Skipping {file}: file is empty (0 bytes)")
+            continue
+        nonempty_files.append(file)
+
+    all_files = nonempty_files
+    if not all_files:
+        print("❌ No non-empty CSV files found in the directory.")
+        return
+
     # Sort files by modification time (latest last)
     all_files.sort(key=lambda f: os.path.getmtime(os.path.join(input_dir, f)))
 
@@ -531,12 +552,25 @@ def _merge_single_rat_session_files(
             print(f"✅ {folder_name} is already up to date; no local output was rewritten.")
             return existing_df
 
-    # Latest file defines reference columns and order
-    latest_file = files_to_merge[-1]
-    ref_path = os.path.join(input_dir, latest_file)
-    ref_df = pd.read_csv(ref_path)
-    reference_columns = list(ref_df.columns)
-    print(f"Using latest file '{latest_file}' as column reference ({len(reference_columns)} columns).")
+    # In an incremental merge, preserve the established schema and column
+    # order from the existing merged file.  A newly exported daily file should
+    # not redefine the historical merged structure.  During a full rebuild,
+    # use the newest non-empty daily file as the initial reference instead.
+    if existing_df is not None:
+        reference_columns = list(existing_df.columns)
+        print(
+            f"Using existing merged file '{os.path.basename(output_file)}' "
+            f"as column reference ({len(reference_columns)} columns)."
+        )
+    else:
+        latest_file = files_to_merge[-1]
+        ref_path = os.path.join(input_dir, latest_file)
+        ref_df = pd.read_csv(ref_path)
+        reference_columns = list(ref_df.columns)
+        print(
+            f"Using latest file '{latest_file}' as column reference "
+            f"({len(reference_columns)} columns)."
+        )
 
     merged_dataframes = []
     all_columns = list(reference_columns)  # maintain order of reference columns

@@ -33,6 +33,7 @@ DEFAULT_MANIFEST = (
 )
 RAW_ROOT_RELATIVE = Path("RatBehaviorRoom/Rats/ILDtask/ASD_MV animals")
 LOCAL_TO_DRIVE_ROOT = {
+    "CNTNAP2_cohort4": Path("cntnap2"),
     "CNTNAP2_cohort3": Path("cntnap2/Cohort 3"),
     "SHANK3_cohort1": Path("Shank3/Cohort 1"),
     "SHANK3_cohort2": Path("Shank3"),
@@ -156,7 +157,13 @@ def compare_expected_change(local: Path, drive_current: Path) -> tuple[bool, str
     if old_numeric.isna().any() or new_numeric.isna().any():
         return False, "changed session_type values are not numeric"
     directions = set(zip(old_numeric.astype(int), new_numeric.astype(int)))
-    if directions not in ({(1, 2)}, {(2, 1)}):
+    allowed_directions = {
+        (1, 2),
+        (2, 1),
+        (3, 23),
+        (23, 3),
+    }
+    if len(directions) != 1 or next(iter(directions)) not in allowed_directions:
         return False, f"unexpected or mixed session_type changes: {sorted(directions)}"
 
     old_value, new_value = next(iter(directions))

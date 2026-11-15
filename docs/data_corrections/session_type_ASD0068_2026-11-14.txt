@@ -1,0 +1,11 @@
+Session-type correction for ASD0068
+Date: 2026-11-14
+
+Reason: session_type 3 was entered in error and should be session_type 23.
+The corrected local daily files and merged file are preserved with backups in
+outputs/data_corrections/ASD0068_session_type_3_to_23_20261114_102522/.
+
+- DataFiles/CNTNAP2_cohort4/ASD0068/out_ASD0068_261102.csv
+- DataFiles/CNTNAP2_cohort4/ASD0068/out_ASD0068_261109.csv
+- DataFiles/CNTNAP2_cohort4/ASD0068/out_ASD0068_261110.csv
+- DataFiles/CNTNAP2_cohort4/ASD0068/out_ASD0068_261113.csv

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import date
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -79,6 +80,57 @@ def portuguese_public_holidays(
     return holidays
 
 
+def non_training_dates_from_config(
+    config_path,
+    *,
+    years,
+    data=None,
+):
+    """Return public holidays plus configured closure dates for ``data``.
+
+    The CSV must contain ``date``, ``scope`` and optionally ``reason``.
+    Supported scopes are ``all`` and ``experimenter:<name>``.  When ``data``
+    contains an ``experimenter`` column, experimenter-specific dates are
+    included only when that experimenter is present in the data.
+    """
+    dates = set(portuguese_public_holidays(years))
+    config_path = Path(config_path)
+    if not config_path.exists():
+        return dates
+
+    config = pd.read_csv(config_path)
+    required = {"date", "scope"}
+    missing = required.difference(config.columns)
+    if missing:
+        raise ValueError(
+            f"Non-training date config is missing columns: {sorted(missing)}"
+        )
+
+    config["date"] = pd.to_datetime(
+        config["date"], errors="coerce", format="mixed"
+    ).dt.normalize()
+    config["scope"] = config["scope"].astype(str).str.strip().str.lower()
+    config = config[config["date"].notna()]
+
+    dates.update(config.loc[config["scope"].eq("all"), "date"].tolist())
+
+    experimenters = set()
+    if data is not None and "experimenter" in data.columns:
+        experimenters = set(
+            data["experimenter"]
+            .dropna()
+            .astype(str)
+            .str.strip()
+            .str.lower()
+        )
+
+    for experimenter in experimenters:
+        scope = f"experimenter:{experimenter}"
+        dates.update(config.loc[config["scope"].eq(scope), "date"].tolist())
+
+    return dates
+
+
 def _working_day_after(date, working_days: int, holiday_dates=None):
     if pd.isna(date):
         return pd.NaT
@@ -122,6 +174,44 @@ def _session_summary(df: pd.DataFrame) -> pd.DataFrame:
             session_date=("session_date", "min"),
         )
     )
+
+
+def level16_schedule_summary(
+    df: pd.DataFrame,
+    *,
+    expected_sessions: int = 10,
+    holiday_dates=None,
+) -> pd.DataFrame:
+    """Summarize actual or expected progress to the first level-16 session."""
+    sessions = _session_summary(df)
+    rows = []
+    for animal, animal_sessions in sessions.groupby("animal", sort=True):
+        animal_sessions = animal_sessions.sort_values("session_num")
+        first = animal_sessions.iloc[0]
+        qualifying = animal_sessions[
+            animal_sessions["session_type_num"].eq(1)
+            & animal_sessions["max_training_level"].ge(16)
+        ]
+        if qualifying.empty:
+            rows.append({
+                "animal": animal,
+                "sessions_to_level16": pd.NA,
+                "level16_status": "not yet reached",
+                "level16_schedule_session": int(first["session_num"]) + expected_sessions - 1,
+                "level16_schedule_date": _working_day_after(
+                    first["session_date"], expected_sessions - 1, holiday_dates
+                ),
+            })
+        else:
+            reached = qualifying.iloc[0]
+            rows.append({
+                "animal": animal,
+                "sessions_to_level16": int(reached["session_num"] - first["session_num"] + 1),
+                "level16_status": "reached",
+                "level16_schedule_session": int(reached["session_num"]),
+                "level16_schedule_date": reached["session_date"],
+            })
+    return pd.DataFrame(rows)
 
 
 def forecast_training_completion(

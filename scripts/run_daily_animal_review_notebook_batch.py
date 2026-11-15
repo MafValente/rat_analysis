@@ -29,6 +29,55 @@ def subject_file_for_animal(animal: str) -> str:
     return f"merged_{animal}.csv"
 
 
+def load_forecast_texts(line: str, cohort: str) -> dict[str, str]:
+    """Load the latest cohort forecast as text for the vector PDF overlay."""
+    history_path = ROOT / "outputs" / "training_forecast_history.csv"
+    if not history_path.exists():
+        return {}
+    try:
+        history = pd.read_csv(history_path)
+    except (pd.errors.ParserError, OSError):
+        return {}
+    required = {"animal", "calculated_on"}
+    if not required.issubset(history.columns):
+        return {}
+    # Notebook 2 history rows predate line/cohort columns.  The batch command
+    # supplies the line/cohort context, so all rows in this history file are
+    # treated as belonging to the current report.
+    history["calculated_on"] = pd.to_datetime(
+        history["calculated_on"], errors="coerce", format="mixed"
+    )
+    history = history.sort_values("calculated_on").drop_duplicates(
+        "animal", keep="last"
+    )
+    texts = {}
+    for _, row in history.iterrows():
+        day = row.get("predicted_last_training_day", row.get("predicted_last_training_date", ""))
+        main_text = (
+            f"Training forecast — type 1 at level 16: "
+            f"{row.get('type1_level16_completed', '')}/{row.get('type1_level16_required', '')}; "
+            f"type 2: {row.get('type2_completed', '')}/{row.get('type2_required', '')}; "
+            f"type 23: {row.get('type23_completed', '')}/{row.get('type23_required', '')}; "
+            f"remaining: {row.get('remaining_sessions_total', '')}; "
+            f"predicted final day: {day}"
+        )
+        status = str(row.get("forecast_status", "")).strip()
+        remaining = pd.to_numeric(row.get("remaining_sessions_total"), errors="coerce")
+        if pd.notna(remaining) and remaining <= 0:
+            status = "COMPLETE"
+        status_color = {
+            "ahead": "#16803A",
+            "behind": "#C62828",
+            "COMPLETE": "#16803A",
+        }.get(status, "black")
+        texts[str(row["animal"]).strip()] = (
+            main_text,
+            f"Schedule status: {status}",
+            status_color,
+        )
+    return texts
+
+
 def latest_training_level_for_animal(line: str, cohort: str, animal: str) -> int:
     path = Path(get_base_dir(line, cohort)) / subject_file_for_animal(animal)
     if not path.exists():
@@ -251,7 +300,10 @@ def main() -> int:
 
     report_path = save_cohort_report(
         args.out_dir / args.line / args.cohort / "daily_animal_review.pdf",
-        report_pages, line=args.line, cohort=args.cohort,
+        report_pages,
+        line=args.line,
+        cohort=args.cohort,
+        forecast_texts=load_forecast_texts(args.line, args.cohort),
     )
     print(f"PDF report: {report_path}")
     print(f"Completed {total} animal(s).")
