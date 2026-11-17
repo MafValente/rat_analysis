@@ -19,6 +19,11 @@ os.environ.setdefault("JUPYTER_DATA_DIR", str(ROOT / ".jupyter_data"))
 os.environ.setdefault("JUPYTER_RUNTIME_DIR", str(ROOT / ".jupyter_runtime"))
 
 from analysis.daily_merge import get_animals_for_cohort, get_base_dir
+from analysis.training_forecast import (
+    DEFAULT_TRAINING_REQUIREMENTS,
+    forecast_training_completion,
+    non_training_dates_from_config,
+)
 from Pipeline.daily_review_report import save_cohort_report
 
 
@@ -27,6 +32,50 @@ DEFAULT_NOTEBOOK = ROOT / "notebooks" / "ASD" / "02_daily_animal_review.ipynb"
 
 def subject_file_for_animal(animal: str) -> str:
     return f"merged_{animal}.csv"
+
+
+def level16_type1_bouts(line: str, cohort: str, animal: str) -> str:
+    """Return consecutive qualifying level-16/type-1 session counts."""
+    path = Path(get_base_dir(line, cohort)) / subject_file_for_animal(animal)
+    try:
+        data = pd.read_csv(
+            path,
+            usecols=["session", "session_type", "training_level"],
+        )
+    except (OSError, ValueError, pd.errors.ParserError):
+        return "unknown", None, None, None
+    sessions = (
+        data.assign(
+            session_num=pd.to_numeric(data["session"], errors="coerce"),
+            session_type_num=pd.to_numeric(data["session_type"], errors="coerce"),
+            training_level_num=pd.to_numeric(data["training_level"], errors="coerce"),
+        )
+        .dropna(subset=["session_num"])
+        .groupby("session_num", as_index=False)
+        .agg(
+            session_type_num=("session_type_num", "first"),
+            max_training_level=("training_level_num", "max"),
+        )
+        .sort_values("session_num")
+    )
+    qualifying = sessions.loc[
+        sessions["session_type_num"].eq(1)
+        & sessions["max_training_level"].ge(16),
+        "session_num",
+    ].astype(int).tolist()
+    type2_count = int(sessions["session_type_num"].eq(2).sum())
+    type23_count = int(sessions["session_type_num"].eq(23).sum())
+    if not qualifying:
+        return "none", 0, type2_count, type23_count
+    bouts = []
+    start = previous = qualifying[0]
+    for session in qualifying[1:]:
+        if session != previous + 1:
+            bouts.append(previous - start + 1)
+            start = session
+        previous = session
+    bouts.append(previous - start + 1)
+    return " + ".join(str(value) for value in bouts), len(qualifying), type2_count, type23_count
 
 
 def load_forecast_texts(line: str, cohort: str) -> dict[str, str]:
@@ -47,22 +96,60 @@ def load_forecast_texts(line: str, cohort: str) -> dict[str, str]:
     history["calculated_on"] = pd.to_datetime(
         history["calculated_on"], errors="coerce", format="mixed"
     )
+    history = history.loc[
+        history["calculated_on"].notna()
+        & history.get("forecast_status", pd.Series(index=history.index)).notna()
+    ].copy()
     history = history.sort_values("calculated_on").drop_duplicates(
         "animal", keep="last"
     )
     texts = {}
     for _, row in history.iterrows():
-        day = row.get("predicted_last_training_day", row.get("predicted_last_training_date", ""))
+        animal = str(row["animal"]).strip()
+        current_forecast = row
+        current_path = Path(get_base_dir(line, cohort)) / subject_file_for_animal(animal)
+        try:
+            current_data = pd.read_csv(current_path, low_memory=False)
+            current_forecast = forecast_training_completion(
+                current_data,
+                requirements=DEFAULT_TRAINING_REQUIREMENTS,
+                holiday_dates=non_training_dates_from_config(
+                    ROOT / "config" / "non_training_dates.csv",
+                    years=range(pd.Timestamp.now().year - 1, pd.Timestamp.now().year + 6),
+                    data=current_data,
+                ),
+            ).iloc[0]
+        except (OSError, ValueError, pd.errors.ParserError, IndexError):
+            pass
+        day = current_forecast.get(
+            "predicted_last_training_day",
+            current_forecast.get("predicted_last_training_date", ""),
+        )
+        sequence, current_type1_count, current_type2_count, current_type23_count = level16_type1_bouts(
+            line, cohort, str(row["animal"]).strip()
+        )
+        if current_type1_count is None:
+            sequence = str(row.get("type1_level16_completed", ""))
+        type2_count = (
+            current_type2_count
+            if current_type2_count is not None
+            else row.get("type2_completed", "")
+        )
+        type23_count = (
+            current_type23_count
+            if current_type23_count is not None
+            else row.get("type23_completed", "")
+        )
         main_text = (
             f"Training forecast — type 1 at level 16: "
-            f"{row.get('type1_level16_completed', '')}/{row.get('type1_level16_required', '')}; "
-            f"type 2: {row.get('type2_completed', '')}/{row.get('type2_required', '')}; "
-            f"type 23: {row.get('type23_completed', '')}/{row.get('type23_required', '')}; "
-            f"remaining: {row.get('remaining_sessions_total', '')}; "
+            f"{sequence}/{current_forecast.get('type1_level16_required', row.get('type1_level16_required', ''))}; "
+            f"type 2: {type2_count}/{current_forecast.get('type2_required', row.get('type2_required', ''))}; "
+            f"type 23: {type23_count}/{current_forecast.get('type23_required', row.get('type23_required', ''))}; "
+            f"remaining: {current_forecast.get('remaining_sessions_total', row.get('remaining_sessions_total', ''))}; "
             f"predicted final day: {day}"
         )
         status = str(row.get("forecast_status", "")).strip()
-        remaining = pd.to_numeric(row.get("remaining_sessions_total"), errors="coerce")
+        remaining = pd.to_numeric(current_forecast.get("remaining_sessions_total"), errors="coerce")
         if pd.notna(remaining) and remaining <= 0:
             status = "COMPLETE"
         status_color = {
