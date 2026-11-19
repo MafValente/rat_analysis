@@ -183,6 +183,18 @@ def _format_psychometric_tick(x: float) -> str:
     return f"{x:g}"
 
 
+def _apply_psychometric_axis_rules(ax) -> None:
+    """Use consistent psychometric limits and suppress unwanted endpoint ticks."""
+    ticks = list(ax.get_xticks())
+    labels = [
+        "" if any(np.isclose(value, hidden) for hidden in (-50, 50, -2, 2))
+        else _format_psychometric_tick(value)
+        for value in ticks
+    ]
+    ax.set_xticklabels(labels)
+    ax.set_ylim(-0.05, 1.05)
+
+
 def _display_abl_label(abl: float | int, ilds=None) -> str:
     abl_num = pd.to_numeric(pd.Series([abl]), errors="coerce").iloc[0]
     if pd.isna(abl_num):
@@ -1153,7 +1165,7 @@ def plot_stakes_group_summary_with_jnd(
     psy_for_ticks = psy_group_by_ramp if use_ramp_split else psy_group
     xticks = sorted(set(DataHelpers.shift_ILD_for_ABL50(psy_for_ticks["ILD"])) | {0.0}) if not psy_for_ticks.empty else [-18, 0, 18]
     ax_psy.set_xticks(xticks)
-    ax_psy.set_xticklabels([_format_psychometric_tick(x) for x in xticks])
+    _apply_psychometric_axis_rules(ax_psy)
     if not psy_for_ticks.empty:
         ax_psy.set_xlim(min(xticks) - 1, max(xticks) + 1)
     ax_psy.legend(fontsize=13, frameon=False, loc="upper left")
@@ -1633,7 +1645,7 @@ def plot_daily_animal_summary(
 
     xticks, xlim = _psychometric_ticks_and_limits(results)
     ax_psy.set_xticks(xticks)
-    ax_psy.set_xticklabels([_format_psychometric_tick(x) for x in xticks])
+    _apply_psychometric_axis_rules(ax_psy)
     ax_psy.set_xlim(*xlim)
     ax_psy.legend(fontsize=16, frameon=False)
 
@@ -1983,6 +1995,11 @@ def _make_bins(values, bin_width, *, start=None, stop=None):
     vmax = values.max() if stop is None else stop
     if pd.isna(vmin) or pd.isna(vmax) or vmin == vmax:
         vmax = vmin + bin_width
+    # Guard against corrupt timing outliers creating billions of histogram
+    # bins (for example a single malformed RT value in one animal file).
+    n_bins = int(np.ceil((vmax - vmin) / bin_width))
+    if n_bins > 10000:
+        vmax = vmin + 10000 * bin_width
     return np.arange(vmin, vmax + bin_width, bin_width)
 
 
@@ -2018,14 +2035,14 @@ def plot_timing_histograms(
     }
 
     bins_top = {
-        "fix_time": _make_bins(df_valid["fix_time"], bin_width_ft, start=0),
-        "intended_fix_time": _make_bins(df_valid["intended_fix_time"], bin_width_ft, start=0),
-        "cnp_time": _make_bins(df_valid["cnp_time"], bin_width_cnp),
+        "fix_time": _make_bins(df_valid["fix_time"], bin_width_ft, start=0, stop=2000),
+        "intended_fix_time": _make_bins(df_valid["intended_fix_time"], bin_width_ft, start=0, stop=2300),
+        "cnp_time": _make_bins(df_valid["cnp_time"], bin_width_cnp, start=-1, stop=10),
     }
     bins_bottom = {
-        "timed_rt": _make_bins(df["timed_rt"], bin_width_rt),
-        "timed_mt": _make_bins(df_valid["timed_mt"], bin_width_mt),
-        "timed_lnp": _make_bins(df_valid["timed_lnp"], bin_width_lnp),
+        "timed_rt": _make_bins(df["timed_rt"], bin_width_rt, start=-0.5, stop=0.5),
+        "timed_mt": _make_bins(df_valid["timed_mt"], bin_width_mt, start=0, stop=1),
+        "timed_lnp": _make_bins(df_valid["timed_lnp"], bin_width_lnp, start=0, stop=0.02),
     }
     bin_labels = {
         "fix_time": bin_width_ft,
@@ -2110,7 +2127,7 @@ def plot_rt_histogram_by_abl(
         df_rt = df_rt[~df_rt["ABL"].isin(exclude_abls)]
     subject_id = subject_id or prepared["info"].get("animal") or "Animal"
 
-    bins = _make_bins(df_rt["timed_rt"], bin_width)
+    bins = _make_bins(df_rt["timed_rt"], bin_width, start=-0.5, stop=0.75)
     fig, ax = plt.subplots(figsize=figsize)
     for i, abl in enumerate(sorted(df_rt["ABL"].unique())):
         df_abl = df_rt[df_rt["ABL"] == abl]
