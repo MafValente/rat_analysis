@@ -39,11 +39,14 @@ def write_figures_page(pdf, animal: str, plots: list[Figure], *, line: str,
         if index >= len(plots):
             continue
         buf = BytesIO()
-        plots[index].savefig(buf, format="png", dpi=60, bbox_inches="tight")
+        # Keep enough raster resolution for text, axes, and fine traces in
+        # the assembled PDF.  The previous 60-DPI intermediate image was
+        # visibly blurred after PDF assembly.
+        plots[index].savefig(buf, format="png", dpi=180, bbox_inches="tight")
         buf.seek(0)
         ax.imshow(mpimg.imread(buf))
         buf.close()
-    pdf.savefig(fig, dpi=120)
+    pdf.savefig(fig, dpi=200)
     fig.clear()
     plt.close(fig)
     for plot in plots:

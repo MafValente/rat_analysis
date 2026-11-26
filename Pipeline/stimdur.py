@@ -755,7 +755,7 @@ def plot_stimdur_comparison(
 
     figures: dict[str, Any] = {}
 
-    if plot_mode in {"by_view", "all"}:
+    if plot_mode in {"by_view", "all", "report"}:
         figures["by_view"] = {}
         for view in views:
             fig = plot_stimdur_4x3_for_view(
@@ -772,7 +772,7 @@ def plot_stimdur_comparison(
             if show:
                 plt.show()
 
-    if plot_mode in {"by_stimdur", "all"}:
+    if plot_mode in {"by_stimdur", "all", "report"}:
         figures["by_stimdur"] = {}
         for stimdur in stimdur_specs:
             fig = plot_genotypes_4x3_for_stimdur(
@@ -792,7 +792,7 @@ def plot_stimdur_comparison(
 
     # performance_all retains the per-genotype performance figures and adds
     # the combined ABL × ILD grid and combined-genotype ABL panels.
-    if plot_mode in {"performance_by_view", "performance_all", "all"}:
+    if plot_mode in {"performance_by_view", "performance_all", "all", "report"}:
         figures["performance_by_view"] = {}
         for view in views:
             fig = plot_absild_perf_across_stimdur_1x3_for_view(
@@ -826,7 +826,7 @@ def plot_stimdur_comparison(
             if show:
                 plt.show()
 
-    if plot_mode in {"performance_all", "all"}:
+    if plot_mode in {"performance_all", "all", "report"}:
         figures["performance_all"] = plot_absild_perf_3x5_all_genotypes(
             prepared=prepared,
             views=views,
@@ -858,7 +858,7 @@ def plot_stimdur_comparison(
         if show:
             plt.show()
 
-    valid_modes = {"by_view", "by_stimdur", "performance_by_view", "performance_all", "kreg_by_view", "all"}
+    valid_modes = {"by_view", "by_stimdur", "performance_by_view", "performance_all", "kreg_by_view", "all", "report"}
     if plot_mode not in valid_modes:
         raise ValueError(f"plot_mode must be one of {sorted(valid_modes)}.")
 

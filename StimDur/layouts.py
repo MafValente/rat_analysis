@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import Dict, List, Optional, Sequence
+import re
 import matplotlib.pyplot as plt
 from matplotlib import colors as mcolors
 import pandas as pd
@@ -13,6 +14,66 @@ from .plots import (
 from .prepare import sem, std
 from Juananalysis.kernel_regression import build_hierarchical_data_full, hierarchical_bootstrap_joint
 from Juananalysis.plot_results import shaded_curve
+
+
+def _view_genotype_key(view_name: str) -> str | None:
+    """Return the genotype encoded in a view name."""
+    text = str(view_name).strip().lower()
+    for genotype in ("wt", "het", "hom"):
+        if text == genotype or text.startswith(f"{genotype}_") or text.startswith(f"{genotype} "):
+            return genotype
+    return None
+
+
+def _view_dataset_key(view_name: str) -> str | None:
+    """Return the dataset/cohort portion of a genotype-dataset view name."""
+    text = str(view_name).strip().lower()
+    match = re.search(r"(?:^|[\s_])(shank3|cntnap2):?cohort(\d+)", text)
+    if match:
+        return f"{match.group(1)}:cohort{match.group(2)}"
+    match = re.search(r"cohort(\d+)", text)
+    if match:
+        return f"cohort{match.group(1)}"
+    return None
+
+
+def _view_trace_appearance(view_name: str, index: int = 0) -> tuple[str, str]:
+    """Return a distinct trace for genotype-only or genotype-dataset views."""
+    by_genotype = {"wt": ("-", "o"), "het": (":", "^"), "hom": ("--", "s")}
+    by_dataset = {
+        "cohort1": ("-", "o"),
+        "cohort2": ("--", "s"),
+        "cohort3": (":", "^"),
+        "cohort4": ("-.", "D"),
+    }
+    genotype = _view_genotype_key(view_name)
+    dataset = _view_dataset_key(view_name)
+
+    # In genotype-dataset views, colour identifies genotype and the
+    # line/marker identifies dataset.
+    if dataset is not None:
+        cohort = dataset.split("cohort")[-1]
+        return by_dataset.get(f"cohort{cohort}", ("-", "o"))
+
+    if genotype in by_genotype:
+        return by_genotype[genotype]
+    return (("-", "o"), ("--", "s"), (":", "^"), ("-.", "D"))[index % 4]
+
+
+def _genotype_legend_handles(views, labels):
+    from matplotlib.lines import Line2D
+
+    handles = []
+    for i, view in enumerate(views):
+        linestyle, marker = _view_trace_appearance(view.name, i)
+        handles.append(
+            Line2D(
+                [], [], color="black", linestyle=linestyle, marker=marker,
+                markerfacecolor="black" if linestyle == "-" else "white",
+                label=labels.get(view.name, view.name),
+            )
+        )
+    return handles
 
 
 def plot_stimdur_4x3_for_view(
@@ -154,9 +215,21 @@ def plot_genotypes_4x3_for_stimdur(
 
             color = view_colors.get(v.name, f"C{i % 10}")
 
-            plot_rt_on_ax(ax_rt, tables, abl=abl, color=color, cfg=cfg)
-            plot_mt_on_ax(ax_mt, tables, abl=abl, color=color, cfg=cfg)
-            plot_psy_on_ax(ax_psy, tables, abl=abl, color=color, cfg=cfg)
+            linestyle, marker = _view_trace_appearance(v.name, i)
+            markerfacecolor = color if linestyle == "-" else "white"
+
+            plot_rt_on_ax(
+                ax_rt, tables, abl=abl, color=color, cfg=cfg,
+                linestyle=linestyle, marker=marker, markerfacecolor=markerfacecolor,
+            )
+            plot_mt_on_ax(
+                ax_mt, tables, abl=abl, color=color, cfg=cfg,
+                linestyle=linestyle, marker=marker, markerfacecolor=markerfacecolor,
+            )
+            plot_psy_on_ax(
+                ax_psy, tables, abl=abl, color=color, cfg=cfg,
+                linestyle=linestyle, marker=marker, markerfacecolor=markerfacecolor,
+            )
 
         ax_rt.set_title(f"{stimdur_title} — ABL {abl} RT", fontsize=style.title_fs, pad=style.title_pad)
         ax_mt.set_title(f"{stimdur_title} — ABL {abl} MT", fontsize=style.title_fs, pad=style.title_pad)
@@ -971,7 +1044,13 @@ def plot_absild_perf_3x5_all_genotypes(
 
                 color = view_colors.get(v.name, f"C{i % 10}")
                 label = view_pretty.get(v.name, v.name)
-                ax.errorbar(x, y, yerr=yerr, marker="o", linewidth=2, capsize=3, color=color, label=label)
+                linestyle, marker = _view_trace_appearance(v.name, i)
+                ax.errorbar(
+                    x, y, yerr=yerr, marker=marker, linestyle=linestyle,
+                    markerfacecolor=color if linestyle == "-" else "white",
+                    markeredgecolor=color, linewidth=2, capsize=3,
+                    color=color, label=label,
+                )
 
             ax.set_title(f"ABL {abl} | |ILD| {absild:g}", fontsize=style.title_fs, pad=style.title_pad)
             ax.set_xticks(x)
@@ -1194,12 +1273,10 @@ def plot_absild_perf_all_views_by_abl(
     }
     colors = {ild: f"C{i % 10}" for i, ild in enumerate(absilds)}
     patterns = [("-", "o"), ("--", "s"), (":", "^"), ("-.", "D")]
-    appearances = {}
-    for i, view in enumerate(views):
-        genotype = view.name.lower().split()[-1]
-        appearances[view.name] = {
-            "wt": ("-", "o"), "hom": ("--", "s"), "het": (":", "^"),
-        }.get(genotype, patterns[i % len(patterns)])
+    appearances = {
+        view.name: _view_trace_appearance(view.name, i)
+        for i, view in enumerate(views)
+    }
 
     fig, axes = plt.subplots(1, len(abls), figsize=(8 * len(abls), 7), sharey=True, squeeze=False)
     for ax, abl in zip(axes[0], abls):
@@ -1261,15 +1338,20 @@ def plot_perf_absild_by_view_and_abl(
         sharex=True, sharey=True, squeeze=False,
     )
 
-    view_styles = {}
-    for view in views:
-        view_lower = view.name.lower()
-        view_styles[view.name] = "--" if "hom" in view_lower else "-"
+    view_styles = {
+        view.name: _view_trace_appearance(view.name, i)[0]
+        for i, view in enumerate(views)
+    }
+    view_markers = {
+        view.name: _view_trace_appearance(view.name, i)[1]
+        for i, view in enumerate(views)
+    }
 
     for col, abl in enumerate(abls):
         ax = axes[0, col]
         for view in views:
             linestyle = view_styles[view.name]
+            marker = view_markers[view.name]
             for name in names:
                 summary = _get_or_build_absild_summary(prepared[view.name][name])
                 summary = summary[summary["ABL"].astype(int).eq(abl)]
@@ -1279,7 +1361,7 @@ def plot_perf_absild_by_view_and_abl(
                 color = colors.get(name, f"C{names.index(name) % 10}")
                 ax.errorbar(
                     summary["abs_ILD"], summary["mean"], yerr=summary["sem"],
-                    color=color, marker="o", linestyle=linestyle,
+                    color=color, marker=marker, linestyle=linestyle,
                     markerfacecolor="white" if linestyle == "--" else color,
                     markeredgecolor=color, linewidth=2, capsize=3,
                 )
@@ -1300,11 +1382,7 @@ def plot_perf_absild_by_view_and_abl(
                linewidth=2, label=pretty.get(name, name))
         for i, name in enumerate(names)
     ]
-    genotype_handles = [
-        Line2D([], [], color="black", marker="o", linestyle="-", label="WT"),
-        Line2D([], [], color="black", marker="o", linestyle="--",
-               markerfacecolor="white", label="HOM"),
-    ]
+    genotype_handles = _genotype_legend_handles(views, labels)
     legend_duration = fig.legend(
         handles=duration_handles, title="Stimulus duration",
         loc="upper left", bbox_to_anchor=(1.01, 0.98),
@@ -1345,14 +1423,19 @@ def plot_perf_absild_combined_durations(
         sharex=True, sharey=True, squeeze=False,
     )
     view_styles = {
-        view.name: ("--" if "hom" in view.name.lower() else "-")
-        for view in views
+        view.name: _view_trace_appearance(view.name, i)[0]
+        for i, view in enumerate(views)
+    }
+    view_markers = {
+        view.name: _view_trace_appearance(view.name, i)[1]
+        for i, view in enumerate(views)
     }
 
     for col, abl in enumerate(abls):
         ax = axes[0, col]
         for view in views:
             linestyle = view_styles[view.name]
+            marker = view_markers[view.name]
             for group_name, duration_names in duration_groups.items():
                 summaries = []
                 for duration_name in duration_names:
@@ -1379,7 +1462,7 @@ def plot_perf_absild_combined_durations(
                 )
                 ax.errorbar(
                     combined["abs_ILD"], combined["mean"], yerr=combined["sem"],
-                    color=color, marker="o", linestyle=linestyle,
+                    color=color, marker=marker, linestyle=linestyle,
                     markerfacecolor="white" if linestyle == "--" else color,
                     markeredgecolor=color, linewidth=2, capsize=3,
                 )
@@ -1400,11 +1483,7 @@ def plot_perf_absild_combined_durations(
                linewidth=2, label=label)
         for i, (label, group) in enumerate(duration_groups.items())
     ]
-    genotype_handles = [
-        Line2D([], [], color="black", marker="o", linestyle="-", label="WT"),
-        Line2D([], [], color="black", marker="o", linestyle="--",
-               markerfacecolor="white", label="HOM"),
-    ]
+    genotype_handles = _genotype_legend_handles(views, labels)
     legend_duration = fig.legend(
         handles=duration_handles, title="Combined duration",
         loc="upper left", bbox_to_anchor=(1.01, 0.98),

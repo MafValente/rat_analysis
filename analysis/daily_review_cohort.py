@@ -29,7 +29,12 @@ def filter_daily_review_rows(df: pd.DataFrame) -> pd.DataFrame:
             short_duration_value=None,
         )
         keep_23 = out.index.isin(labeled.index[labeled["block_condition"].eq("unbiased")])
-    return out[keep_non_23 | (keep_23 & short_duration.eq(0))].copy()
+    block = pd.to_numeric(out.get("block"), errors="coerce")
+    stim_dur = pd.to_numeric(out.get("stim_dur"), errors="coerce")
+    keep_23_block1_rt = session_type.eq(23) & block.eq(1) & (
+        short_duration.eq(0) | stim_dur.eq(6000)
+    )
+    return out[keep_non_23 | (keep_23 & short_duration.eq(0)) | keep_23_block1_rt].copy()
 
 
 def _date_column(df: pd.DataFrame) -> str | None:

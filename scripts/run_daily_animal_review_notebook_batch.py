@@ -459,7 +459,7 @@ def run_cohort_in_memory(args: argparse.Namespace, animals: list[str]) -> int:
         # them; perform the merge before TemporaryDirectory cleans them up.
         subprocess.run(
             ["gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE",
-             "-dCompatibilityLevel=1.4", "-dPDFSETTINGS=/screen", "-sDEVICE=pdfwrite",
+             "-dCompatibilityLevel=1.4", "-dPDFSETTINGS=/prepress", "-sDEVICE=pdfwrite",
              f"-sOutputFile={report_path}", *map(str, page_paths)],
             check=True,
         )

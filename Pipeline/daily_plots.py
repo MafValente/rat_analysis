@@ -12,6 +12,7 @@ from matplotlib.ticker import MaxNLocator
 
 import Helpers.DataHelpers as DataHelpers
 from analysis import psychometric as Psychometric
+from analysis.chronometric import absolute_chronometric_per_animal, summarize_animal_chronometric
 
 
 def _normalize_stakes_sound_ramp_safe(df: pd.DataFrame) -> pd.DataFrame:
@@ -191,6 +192,7 @@ def _apply_psychometric_axis_rules(ax) -> None:
         else _format_psychometric_tick(value)
         for value in ticks
     ]
+    ax.set_xticks(ticks)
     ax.set_xticklabels(labels)
     ax.set_ylim(-0.05, 1.05)
 
@@ -437,7 +439,13 @@ def prepare_daily_animal_data(
         sess = pd.to_numeric(df["session_type"], errors="coerce")
         sd = pd.to_numeric(df["stim_dur"], errors="coerce")
         short_duration = pd.to_numeric(df["short_duration"], errors="coerce")
-        df = df[(sess == 1) | (sd == 6000) | (short_duration == 0)].copy()
+        # Psychometrics use every type-1 block, RT trials from type 2, and
+        # only block-1 RT trials from type 23.
+        block = pd.to_numeric(df.get("block"), errors="coerce")
+        keep_type1 = sess.eq(1)
+        keep_type2_rt = sess.eq(2) & (sd.eq(6000) | short_duration.eq(0))
+        keep_type23_block1_rt = sess.eq(23) & block.eq(1) & (sd.eq(6000) | short_duration.eq(0))
+        df = df[keep_type1 | keep_type2_rt | keep_type23_block1_rt].copy()
 
     df_last = df
     mean_rt = (
@@ -486,6 +494,8 @@ def prepare_stakes_group_data(
     sound_ramp_filter: int | float | list[int | float] | tuple[int | float, ...] | None = None,
     sound_ramp_exclude: int | float | list[int | float] | tuple[int | float, ...] | None = None,
     include_long_duration: bool = True,
+    compute_ramp_summaries: bool = True,
+    compute_jnd: bool = True,
 ) -> dict[str, Any]:
     df = DataHelpers.prepare_data(
         df.copy(),
@@ -541,7 +551,7 @@ def prepare_stakes_group_data(
 
     rt_ramp_summary = pd.DataFrame(columns=["ABL", "sound_ramp_time_num", "ILD", "mean", "sem", "std", "n"])
     mt_ramp_summary = pd.DataFrame(columns=["ABL", "sound_ramp_time_num", "ILD", "mean", "sem", "std", "n"])
-    if df_last["sound_ramp_time_num"].notna().any():
+    if compute_ramp_summaries and df_last["sound_ramp_time_num"].notna().any():
         rt_ramp_per_animal = (
             df_last[(df_last["success"] == 1) & df_last["sound_ramp_time_num"].notna()]
             .groupby(["animal", "ABL", "sound_ramp_time_num", "ILD"], observed=False)["timed_rt"]
@@ -584,39 +594,42 @@ def prepare_stakes_group_data(
                 psychometric_points.append(
                     {"animal": str(animal), "ABL": float(abl), "ILD": float(ild), "PropRight": float(val)}
                 )
-        jnd_df = DataHelpers.compute_jnd_by_ABL(results, skip_ABL=50)
-        if jnd_df is not None and not jnd_df.empty:
-            for _, row in jnd_df.iterrows():
-                jnd_rows.append({"animal": str(animal), "ABL": float(row["ABL"]), "JND": float(row["JND"])})
+        if compute_jnd:
+            jnd_df = DataHelpers.compute_jnd_by_ABL(results, skip_ABL=50)
+            if jnd_df is not None and not jnd_df.empty:
+                for _, row in jnd_df.iterrows():
+                    jnd_rows.append({"animal": str(animal), "ABL": float(row["ABL"]), "JND": float(row["JND"])})
 
         ramp_results_for_animal: dict[float, dict[Any, dict[str, Any]]] = {}
-        for ramp, df_animal_ramp in df_animal.groupby("sound_ramp_time_num", sort=True):
-            if pd.isna(ramp):
-                continue
-            results_ramp = Psychometric.compute_psychometrics_by_ABL(df_animal_ramp, model="my_psycho")
-            ramp_results_for_animal[float(ramp)] = results_ramp
-            for abl, res in results_ramp.items():
-                for ild, val in zip(np.asarray(res["ILDs"]), np.asarray(res["PropLeft"], dtype=float)):
-                    psychometric_points_by_ramp.append(
-                        {
-                            "animal": str(animal),
-                            "sound_ramp_time_num": float(ramp),
-                            "ABL": float(abl),
-                            "ILD": float(ild),
-                            "PropRight": float(val),
-                        }
-                    )
-            jnd_df_ramp = DataHelpers.compute_jnd_by_ABL(results_ramp, skip_ABL=50)
-            if jnd_df_ramp is not None and not jnd_df_ramp.empty:
-                for _, row in jnd_df_ramp.iterrows():
-                    jnd_rows_by_ramp.append(
-                        {
-                            "animal": str(animal),
-                            "sound_ramp_time_num": float(ramp),
-                            "ABL": float(row["ABL"]),
-                            "JND": float(row["JND"]),
-                        }
-                    )
+        if compute_ramp_summaries:
+            for ramp, df_animal_ramp in df_animal.groupby("sound_ramp_time_num", sort=True):
+                if pd.isna(ramp):
+                    continue
+                results_ramp = Psychometric.compute_psychometrics_by_ABL(df_animal_ramp, model="my_psycho")
+                ramp_results_for_animal[float(ramp)] = results_ramp
+                for abl, res in results_ramp.items():
+                    for ild, val in zip(np.asarray(res["ILDs"]), np.asarray(res["PropLeft"], dtype=float)):
+                        psychometric_points_by_ramp.append(
+                            {
+                                "animal": str(animal),
+                                "sound_ramp_time_num": float(ramp),
+                                "ABL": float(abl),
+                                "ILD": float(ild),
+                                "PropRight": float(val),
+                            }
+                        )
+                if compute_jnd:
+                    jnd_df_ramp = DataHelpers.compute_jnd_by_ABL(results_ramp, skip_ABL=50)
+                    if jnd_df_ramp is not None and not jnd_df_ramp.empty:
+                        for _, row in jnd_df_ramp.iterrows():
+                            jnd_rows_by_ramp.append(
+                                {
+                                    "animal": str(animal),
+                                    "sound_ramp_time_num": float(ramp),
+                                    "ABL": float(row["ABL"]),
+                                    "JND": float(row["JND"]),
+                                }
+                            )
         psychometric_results_by_animal_ramp[str(animal)] = ramp_results_for_animal
 
     psy_points = pd.DataFrame(psychometric_points, columns=["animal", "ABL", "ILD", "PropRight"])
@@ -744,6 +757,408 @@ def prepare_stakes_group_data(
         "jnd_indiv_by_ramp": jnd_indiv_by_ramp,
         "group_jnd_by_ramp": group_jnd_by_ramp,
     }
+
+
+def plot_stakes_training_level_comparison(
+    df: pd.DataFrame,
+    *,
+    levels: tuple[int | float, ...] = (7, 11),
+    abl_filter: int | float | list[int | float] | tuple[int | float, ...] | None = 20,
+    sound_ramp_filter: int | float | list[int | float] | tuple[int | float, ...] | None = (0.2, 0.5),
+    sound_ramp_exclude: int | float | list[int | float] | tuple[int | float, ...] | None = None,
+    split_sound_ramps: bool = True,
+    fixation_constant_ms: float | None = None,
+    fixation_exp_mean_ms: float | None = None,
+    common_animals_only: bool = True,
+    rt_max_seconds: float | None = 10,
+    rt_exclude_range_ms: tuple[float, float] | None = None,
+    figsize: tuple[float, float] | None = None,
+) -> tuple[plt.Figure, dict[float, dict[str, Any]], pd.DataFrame]:
+    """Compare psychometric, absolute chronometric, and MT curves by training level and ramp.
+
+    Group points are means of animal-level values and error bars are between-animal
+    SEM. Correct and incorrect chronometrics are calculated separately, first
+    averaging the two signed ILD sides within each animal to match the equal-side
+    absolute-ILD convention used in the Stakes group-analysis notebook. Sound ramps
+    are shown in separate rows when ``split_sound_ramps`` is true and pooled when it
+    is false. ``rt_exclude_range_ms`` removes an inclusive RT interval from the
+    chronometric calculation only. The fixation filters use the YAML-corrected
+    ``fixation_constant`` and ``ft_exp_mean`` configuration fields.
+    """
+    if len(levels) < 2:
+        raise ValueError("Provide at least two training levels to compare.")
+    if rt_exclude_range_ms is not None:
+        if len(rt_exclude_range_ms) != 2:
+            raise ValueError("rt_exclude_range_ms must contain exactly (lower_ms, upper_ms).")
+        rt_exclude_min_ms, rt_exclude_max_ms = map(float, rt_exclude_range_ms)
+        if not np.isfinite([rt_exclude_min_ms, rt_exclude_max_ms]).all():
+            raise ValueError("rt_exclude_range_ms values must be finite.")
+        if rt_exclude_min_ms > rt_exclude_max_ms:
+            raise ValueError("rt_exclude_range_ms must be ordered from lower to upper.")
+    else:
+        rt_exclude_min_ms = rt_exclude_max_ms = None
+    required = {"animal", "training_level"}
+    if fixation_constant_ms is not None:
+        required.add("fixation_constant")
+    if fixation_exp_mean_ms is not None:
+        required.add("ft_exp_mean")
+    missing = sorted(required.difference(df.columns))
+    if missing:
+        raise KeyError(f"Missing columns required for training-level comparison: {missing}")
+
+    comparison_source = df.copy()
+    if fixation_constant_ms is not None:
+        fixation_constant = pd.to_numeric(comparison_source["fixation_constant"], errors="coerce")
+        comparison_source = comparison_source.loc[
+            np.isclose(fixation_constant, float(fixation_constant_ms), equal_nan=False)
+        ].copy()
+    if fixation_exp_mean_ms is not None:
+        fixation_exp_mean = pd.to_numeric(comparison_source["ft_exp_mean"], errors="coerce")
+        comparison_source = comparison_source.loc[
+            np.isclose(fixation_exp_mean, float(fixation_exp_mean_ms), equal_nan=False)
+        ].copy()
+
+    requested_levels = tuple(float(level) for level in levels)
+    training_num = pd.to_numeric(comparison_source["training_level"], errors="coerce")
+    animals_by_level = {
+        level: set(comparison_source.loc[training_num.eq(level), "animal"].dropna().astype(str))
+        for level in requested_levels
+    }
+    absent = [level for level, animals in animals_by_level.items() if not animals]
+    if absent:
+        available = sorted(training_num.dropna().unique().tolist())
+        raise ValueError(f"No rows found for training levels {absent}; available levels: {available}")
+
+    if common_animals_only:
+        selected_animals = set.intersection(*(animals_by_level[level] for level in requested_levels))
+        if not selected_animals:
+            raise ValueError("The requested training levels have no animals in common.")
+    else:
+        selected_animals = set.union(*(animals_by_level[level] for level in requested_levels))
+
+    prepared_by_level: dict[float, dict[str, Any]] = {}
+    summary_rows: list[dict[str, Any]] = []
+    chrono_condition_cols = ["trial_outcome"]
+    if split_sound_ramps:
+        chrono_condition_cols.insert(0, "sound_ramp_time_num")
+    for level in requested_levels:
+        level_input = comparison_source.loc[
+            training_num.eq(level) & comparison_source["animal"].astype(str).isin(selected_animals)
+        ].copy()
+        prepared = prepare_stakes_group_data(
+            level_input,
+            training_level=level,
+            training_level_min=None,
+            training_level_max=None,
+            abl_filter=abl_filter,
+            sound_ramp_filter=sound_ramp_filter,
+            sound_ramp_exclude=sound_ramp_exclude,
+            compute_ramp_summaries=split_sound_ramps,
+            compute_jnd=False,
+        )
+        if prepared["df_last"].empty:
+            raise ValueError(
+                f"No level-{level:g} rows remain after the ABL, ramp, duration, and repeat-trial filters."
+            )
+
+        chrono_input = prepared["df_last"].copy()
+        chrono_input["success_num"] = pd.to_numeric(chrono_input["success"], errors="coerce")
+        chrono_input["timed_rt"] = pd.to_numeric(chrono_input["timed_rt"], errors="coerce")
+        chrono_input = chrono_input[chrono_input["success_num"].isin([1, -1])].copy()
+        chrono_input["trial_outcome"] = np.where(
+            chrono_input["success_num"].eq(1), "Correct", "Incorrect"
+        )
+        if rt_max_seconds is not None:
+            chrono_input = chrono_input[chrono_input["timed_rt"].le(rt_max_seconds)].copy()
+        if rt_exclude_range_ms is not None:
+            excluded_rt = chrono_input["timed_rt"].between(
+                rt_exclude_min_ms / 1000,
+                rt_exclude_max_ms / 1000,
+                inclusive="both",
+            )
+            chrono_input = chrono_input.loc[~excluded_rt].copy()
+        chrono_per_animal = absolute_chronometric_per_animal(
+            chrono_input,
+            condition_cols=chrono_condition_cols,
+            method="side_average",
+            require_both_sides=True,
+        )
+        prepared["absolute_chronometric"] = summarize_animal_chronometric(
+            chrono_per_animal,
+            condition_cols=chrono_condition_cols,
+        )
+        prepared_by_level[level] = prepared
+
+    if not split_sound_ramps:
+        plot_ramps: list[float | None] = [None]
+    elif sound_ramp_filter is None:
+        plot_ramps = sorted(
+            {
+                float(ramp)
+                for prepared in prepared_by_level.values()
+                for ramp in pd.to_numeric(
+                    prepared["df_last"]["sound_ramp_time_num"], errors="coerce"
+                ).dropna().unique()
+            }
+        )
+    else:
+        plot_ramps = [float(ramp) for ramp in np.atleast_1d(sound_ramp_filter)]
+    if not plot_ramps:
+        raise ValueError("No sound ramps are available for the training-level comparison.")
+
+    for level, prepared in prepared_by_level.items():
+        ramp_num = pd.to_numeric(prepared["df_last"]["sound_ramp_time_num"], errors="coerce")
+        for ramp in plot_ramps:
+            ramp_df = (
+                prepared["df_last"]
+                if ramp is None
+                else prepared["df_last"].loc[np.isclose(ramp_num, ramp, equal_nan=False)]
+            )
+            session_columns = [
+                column for column in ("dataset_key", "animal", "session") if column in ramp_df.columns
+            ]
+            summary_rows.append(
+                {
+                    "training_level": int(level) if level.is_integer() else level,
+                    "sound_ramp_time": "pooled" if ramp is None else ramp,
+                    "animals": int(ramp_df["animal"].nunique()),
+                    "sessions": int(ramp_df[session_columns].drop_duplicates().shape[0]),
+                    "trials": len(ramp_df),
+                }
+            )
+
+    apply_daily_plot_style()
+    if figsize is None:
+        figsize = (15, 4.3 * len(plot_ramps))
+    fig, axes = plt.subplots(len(plot_ramps), 3, figsize=figsize, squeeze=False)
+    colors = plt.get_cmap("tab10").colors
+
+    outcome_styles = {
+        "Correct": {"linestyle": "-", "marker": "o"},
+        "Incorrect": {"linestyle": "--", "marker": "s"},
+    }
+    for row, ramp in enumerate(plot_ramps):
+        ax_psy, ax_chrono, ax_mt = axes[row]
+        for index, level in enumerate(requested_levels):
+            prepared = prepared_by_level[level]
+            color = colors[index % len(colors)]
+            label = f"Level {level:g}"
+
+            if ramp is None:
+                psy_ramp = prepared["psy_group"]
+                psy_fits = prepared["psy_mean_fits"]
+            else:
+                psy_group = prepared["psy_group_by_ramp"]
+                psy_ramp = psy_group[np.isclose(psy_group["sound_ramp_time_num"], ramp)]
+                psy_fits = prepared["psy_mean_fits_by_ramp"]
+            for abl, sub in psy_ramp.groupby("ABL", sort=True):
+                ax_psy.errorbar(
+                    DataHelpers.shift_ILD_for_ABL50(sub["ILD"]),
+                    sub["mean"],
+                    yerr=sub["sem"],
+                    color=color,
+                    marker="o",
+                    linestyle="none",
+                    capsize=4,
+                    label=label,
+                )
+                fit_key = int(abl) if ramp is None else (ramp, int(abl))
+                fit = psy_fits.get(fit_key)
+                if fit is not None:
+                    ax_psy.plot(
+                        DataHelpers.shift_ILD_for_ABL50(fit["xx"]),
+                        fit["yy"],
+                        color=color,
+                        linewidth=1.8,
+                    )
+
+            chrono = prepared["absolute_chronometric"]
+            chrono_ramp = (
+                chrono
+                if ramp is None
+                else chrono[np.isclose(chrono["sound_ramp_time_num"], ramp)]
+            )
+            for outcome, outcome_style in outcome_styles.items():
+                sub = chrono_ramp[chrono_ramp["trial_outcome"].eq(outcome)]
+                if sub.empty:
+                    continue
+                ax_chrono.errorbar(
+                    sub["abs_ILD"],
+                    sub["mean"],
+                    yerr=sub["sem"],
+                    color=color,
+                    marker=outcome_style["marker"],
+                    linestyle=outcome_style["linestyle"],
+                    capsize=4,
+                    linewidth=1.8,
+                    label=f"{label} — {outcome}",
+                )
+
+            if ramp is None:
+                mt_ramp = prepared["mean_mt"]
+            else:
+                mean_mt = prepared["mean_mt_by_ramp"]
+                mt_ramp = mean_mt[np.isclose(mean_mt["sound_ramp_time_num"], ramp)]
+            for _, sub in mt_ramp.groupby("ABL", sort=True):
+                ax_mt.errorbar(
+                    DataHelpers.shift_ILD_for_ABL50(sub["ILD"]),
+                    sub["mean"],
+                    yerr=sub["sem"],
+                    color=color,
+                    marker="o",
+                    linestyle="-",
+                    capsize=4,
+                    linewidth=1.8,
+                    label=label,
+                )
+
+        ax_psy.axvline(0, color="black", linestyle="--", linewidth=0.8, zorder=-100)
+        ax_psy.axhline(0.5, color="black", linestyle="--", linewidth=0.8, zorder=-100)
+        ramp_title = "pooled ramps" if ramp is None else f"ramp {ramp:g}"
+        style_axes(
+            ax_psy,
+            title=f"Psychometric — {ramp_title}",
+            xlabel="ILD (dB)",
+            ylabel="Proportion Right",
+            box_aspect=1,
+        )
+        _apply_psychometric_axis_rules(ax_psy)
+        style_axes(
+            ax_chrono,
+            title=f"Chronometric — {ramp_title}",
+            xlabel="|ILD| (dB)",
+            ylabel="Mean RT (s)",
+            box_aspect=None,
+        )
+        style_axes(
+            ax_mt,
+            title=f"Movement Time — {ramp_title}",
+            xlabel="ILD (dB)",
+            ylabel="Mean MT (s)",
+            box_aspect=None,
+        )
+        for ax in axes[row]:
+            handles, labels = ax.get_legend_handles_labels()
+            unique = dict(zip(labels, handles))
+            ax.legend(unique.values(), unique.keys(), frameon=False)
+
+    if split_sound_ramps:
+        ramps_label = f"ramps [{', '.join(f'{ramp:g}' for ramp in plot_ramps)}]"
+    else:
+        included_ramps = (
+            "all available"
+            if sound_ramp_filter is None
+            else ", ".join(f"{float(ramp):g}" for ramp in np.atleast_1d(sound_ramp_filter))
+        )
+        ramps_label = f"ramps pooled [{included_ramps}]"
+    animals_label = "common animals" if common_animals_only else "all available animals"
+    rt_exclusion_label = (
+        ""
+        if rt_exclude_range_ms is None
+        else f"; RT {rt_exclude_min_ms:g}–{rt_exclude_max_ms:g} ms excluded"
+    )
+    fixation_parts = []
+    if fixation_constant_ms is not None:
+        fixation_parts.append(f"constant {float(fixation_constant_ms):g} ms")
+    if fixation_exp_mean_ms is not None:
+        fixation_parts.append(f"exp. mean {float(fixation_exp_mean_ms):g} ms")
+    fixation_label = "" if not fixation_parts else f"; fixation {', '.join(fixation_parts)}"
+    fig.suptitle(
+        f"Training-level comparison ({ramps_label}; {animals_label}"
+        f"{fixation_label}{rt_exclusion_label})",
+        y=0.995,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    return fig, prepared_by_level, pd.DataFrame(summary_rows)
+
+
+def plot_stakes_training_level_comparison_by_animal(
+    df: pd.DataFrame,
+    *,
+    levels: tuple[int | float, ...] = (7, 11),
+    animals: list[str] | tuple[str, ...] | None = None,
+    **comparison_kwargs,
+) -> tuple[
+    dict[str, plt.Figure],
+    dict[str, dict[float, dict[str, Any]]],
+    pd.DataFrame,
+]:
+    """Create one ramp-split training-level comparison figure per animal.
+
+    Only animals with data at every requested training level are eligible. Pass
+    ``animals`` to restrict the output to a selected subset of those animals.
+    All other keyword arguments are forwarded to
+    :func:`plot_stakes_training_level_comparison`.
+    """
+    required = {"animal", "training_level"}
+    missing = sorted(required.difference(df.columns))
+    if missing:
+        raise KeyError(f"Missing columns required for animal comparisons: {missing}")
+
+    eligibility_source = df.copy()
+    fixation_constant_ms = comparison_kwargs.get("fixation_constant_ms")
+    fixation_exp_mean_ms = comparison_kwargs.get("fixation_exp_mean_ms")
+    if fixation_constant_ms is not None:
+        if "fixation_constant" not in eligibility_source.columns:
+            raise KeyError("Missing fixation_constant required for the requested fixation filter.")
+        values = pd.to_numeric(eligibility_source["fixation_constant"], errors="coerce")
+        eligibility_source = eligibility_source.loc[
+            np.isclose(values, float(fixation_constant_ms), equal_nan=False)
+        ].copy()
+    if fixation_exp_mean_ms is not None:
+        if "ft_exp_mean" not in eligibility_source.columns:
+            raise KeyError("Missing ft_exp_mean required for the requested fixation filter.")
+        values = pd.to_numeric(eligibility_source["ft_exp_mean"], errors="coerce")
+        eligibility_source = eligibility_source.loc[
+            np.isclose(values, float(fixation_exp_mean_ms), equal_nan=False)
+        ].copy()
+
+    requested_levels = tuple(float(level) for level in levels)
+    training_num = pd.to_numeric(eligibility_source["training_level"], errors="coerce")
+    animals_by_level = [
+        set(eligibility_source.loc[training_num.eq(level), "animal"].dropna().astype(str))
+        for level in requested_levels
+    ]
+    eligible_animals = set.intersection(*animals_by_level) if animals_by_level else set()
+    if animals is None:
+        selected_animals = sorted(eligible_animals)
+    else:
+        requested_animals = [str(animal) for animal in animals]
+        unavailable = sorted(set(requested_animals).difference(eligible_animals))
+        if unavailable:
+            raise ValueError(
+                "These animals do not have data at every requested training level: "
+                f"{unavailable}"
+            )
+        selected_animals = requested_animals
+    if not selected_animals:
+        raise ValueError("No animals have data at every requested training level.")
+
+    figures: dict[str, plt.Figure] = {}
+    prepared_by_animal: dict[str, dict[float, dict[str, Any]]] = {}
+    count_frames: list[pd.DataFrame] = []
+    animal_str = df["animal"].astype(str)
+    comparison_kwargs.pop("common_animals_only", None)
+    for animal in selected_animals:
+        animal_df = df.loc[animal_str.eq(animal)].copy()
+        fig, prepared, counts = plot_stakes_training_level_comparison(
+            animal_df,
+            levels=levels,
+            common_animals_only=True,
+            **comparison_kwargs,
+        )
+        if fig._suptitle is not None:
+            title = fig._suptitle.get_text().replace("common animals", f"animal {animal}")
+            fig.suptitle(title, y=0.995)
+        figures[animal] = fig
+        prepared_by_animal[animal] = prepared
+        count_frames.append(counts.assign(animal=animal))
+
+    counts_by_animal = pd.concat(count_frames, ignore_index=True)
+    counts_by_animal = counts_by_animal[
+        ["animal", "training_level", "sound_ramp_time", "animals", "sessions", "trials"]
+    ]
+    return figures, prepared_by_animal, counts_by_animal
 
 
 def _prepare_group_sound_ramp_comparison_data(prepared: dict[str, Any]) -> dict[str, Any]:
@@ -1818,7 +2233,7 @@ def plot_daily_animal_summary_with_jnd(
     )
     xticks, xlim = _psychometric_ticks_and_limits(results)
     ax_psy.set_xticks(xticks)
-    ax_psy.set_xticklabels([_format_psychometric_tick(x) for x in xticks])
+    _apply_psychometric_axis_rules(ax_psy)
     ax_psy.set_xlim(*xlim)
     ax_psy.legend(fontsize=13, frameon=False, loc="upper left")
 
