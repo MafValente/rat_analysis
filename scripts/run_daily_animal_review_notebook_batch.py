@@ -26,8 +26,10 @@ os.environ.setdefault("JUPYTER_RUNTIME_DIR", str(ROOT / ".jupyter_runtime"))
 from analysis.daily_merge import get_animals_for_cohort, get_base_dir
 from analysis.training_forecast import (
     DEFAULT_TRAINING_REQUIREMENTS,
+    compare_forecast_to_baseline,
     forecast_training_completion,
     non_training_dates_from_config,
+    resolve_forecast_baselines,
 )
 from analysis.daily_review_cohort import filter_daily_review_rows, make_forecast_timeline
 from Pipeline.daily_review_report import save_cohort_report, save_cohort_report_from_figures
@@ -122,93 +124,51 @@ def level16_type1_bouts_from_data(data: pd.DataFrame):
 
 
 def load_forecast_texts(line: str, cohort: str, cohort_data: pd.DataFrame | None = None) -> dict[str, str]:
-    """Load the latest cohort forecast as text for the vector PDF overlay."""
-    history_path = ROOT / "outputs" / "training_forecast_history.csv"
-    if not history_path.exists():
+    """Recalculate current forecasts and compare them with fixed baselines."""
+    if cohort_data is None:
+        frames = []
+        for animal in get_animals_for_cohort(line, cohort):
+            path = Path(get_base_dir(line, cohort)) / subject_file_for_animal(animal)
+            try:
+                frame = pd.read_csv(path, low_memory=False)
+            except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError):
+                continue
+            frame["animal"] = str(animal)
+            frames.append(frame)
+        cohort_data = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if cohort_data.empty:
         return {}
-    try:
-        history = pd.read_csv(history_path)
-    except (pd.errors.ParserError, OSError):
-        return {}
-    required = {"animal", "calculated_on"}
-    if not required.issubset(history.columns):
-        return {}
-    # Notebook 2 history rows predate line/cohort columns.  The batch command
-    # supplies the line/cohort context, so all rows in this history file are
-    # treated as belonging to the current report.
-    history["calculated_on"] = pd.to_datetime(
-        history["calculated_on"], errors="coerce", format="mixed"
+    cohort_data = cohort_data.copy()
+    cohort_data["animal"] = cohort_data["animal"].astype(str).str.strip()
+    holiday_dates = non_training_dates_from_config(
+        ROOT / "config" / "non_training_dates.csv",
+        years=range(pd.Timestamp.now().year - 1, pd.Timestamp.now().year + 6),
+        data=cohort_data,
     )
-    history = history.loc[
-        history["calculated_on"].notna()
-        & history.get("forecast_status", pd.Series(index=history.index)).notna()
-    ].copy()
-    history = history.sort_values("calculated_on").drop_duplicates(
-        "animal", keep="last"
+    current = forecast_training_completion(
+        cohort_data, requirements=DEFAULT_TRAINING_REQUIREMENTS,
+        holiday_dates=holiday_dates,
     )
+    baselines = resolve_forecast_baselines(
+        cohort_data, current, baseline_date=pd.Timestamp("2026-11-01"),
+        baseline_path=ROOT / "outputs" / "training_forecast_baselines.csv",
+        requirements=DEFAULT_TRAINING_REQUIREMENTS, holiday_dates=holiday_dates,
+    )
+    current = compare_forecast_to_baseline(current, baselines).set_index("animal")
     texts = {}
-    for _, row in history.iterrows():
-        animal = str(row["animal"]).strip()
-        current_forecast = row
-        current_path = Path(get_base_dir(line, cohort)) / subject_file_for_animal(animal)
-        try:
-            if cohort_data is None:
-                current_data = pd.read_csv(current_path, low_memory=False)
-            else:
-                current_data = cohort_data.loc[cohort_data["animal"].astype(str).str.strip().eq(animal)].copy()
-            current_forecast = forecast_training_completion(
-                current_data,
-                requirements=DEFAULT_TRAINING_REQUIREMENTS,
-                holiday_dates=non_training_dates_from_config(
-                    ROOT / "config" / "non_training_dates.csv",
-                    years=range(pd.Timestamp.now().year - 1, pd.Timestamp.now().year + 6),
-                    data=current_data,
-                ),
-            ).iloc[0]
-        except (OSError, ValueError, pd.errors.ParserError, IndexError):
-            pass
-        day = current_forecast.get(
-            "predicted_last_training_day",
-            current_forecast.get("predicted_last_training_date", ""),
-        )
-        if cohort_data is None:
-            sequence, current_type1_count, current_type2_count, current_type23_count = level16_type1_bouts(line, cohort, animal)
-        else:
-            sequence, current_type1_count, current_type2_count, current_type23_count = level16_type1_bouts_from_data(current_data)
-        if current_type1_count is None:
-            sequence = str(row.get("type1_level16_completed", ""))
-        type2_count = (
-            current_type2_count
-            if current_type2_count is not None
-            else row.get("type2_completed", "")
-        )
-        type23_count = (
-            current_type23_count
-            if current_type23_count is not None
-            else row.get("type23_completed", "")
-        )
+    for animal, row in current.iterrows():
+        current_data = cohort_data.loc[cohort_data["animal"].eq(animal)]
+        sequence, type1_count, type2_count, type23_count = level16_type1_bouts_from_data(current_data)
+        day = row.get("predicted_last_training_day", row.get("predicted_last_training_date", ""))
         main_text = (
-            f"Training forecast — type 1 at level 16: "
-            f"{sequence}/{current_forecast.get('type1_level16_required', row.get('type1_level16_required', ''))}; "
-            f"type 2: {type2_count}/{current_forecast.get('type2_required', row.get('type2_required', ''))}; "
-            f"type 23: {type23_count}/{current_forecast.get('type23_required', row.get('type23_required', ''))}; "
-            f"remaining: {current_forecast.get('remaining_sessions_total', row.get('remaining_sessions_total', ''))}; "
-            f"predicted final day: {day}"
+            f"Training forecast — type 1 at level 16: {sequence}/{row.get('type1_level16_required', '')}; "
+            f"type 2: {type2_count}/{row.get('type2_required', '')}; "
+            f"type 23: {type23_count}/{row.get('type23_required', '')}; "
+            f"remaining: {row.get('remaining_sessions_total', '')}; predicted final day: {day}"
         )
         status = str(row.get("forecast_status", "")).strip()
-        remaining = pd.to_numeric(current_forecast.get("remaining_sessions_total"), errors="coerce")
-        if pd.notna(remaining) and remaining <= 0:
-            status = "COMPLETE"
-        status_color = {
-            "ahead": "#16803A",
-            "behind": "#C62828",
-            "COMPLETE": "#16803A",
-        }.get(status, "black")
-        texts[str(row["animal"]).strip()] = (
-            main_text,
-            f"Schedule status: {status}",
-            status_color,
-        )
+        status_color = {"ahead": "#16803A", "behind": "#C62828", "COMPLETE": "#16803A"}.get(status, "black")
+        texts[animal] = (main_text, f"Schedule status: {status}", status_color)
     return texts
 
 
@@ -358,6 +318,7 @@ def run_cohort_in_memory(args: argparse.Namespace, animals: list[str]) -> int:
     frame, data_dir = _load_cohort_frame(args.line, args.cohort)
     statuses = _load_animal_statuses(data_dir)
     deceased_animals = {a for a, status in statuses.items() if status == "deceased"}
+    complete_animals = {a for a, status in statuses.items() if status == "complete"}
     available = set(frame["animal"].dropna().astype(str).str.strip())
     animals = [str(a).strip() for a in animals if str(a).strip() in available]
     if not animals:
@@ -384,6 +345,13 @@ def run_cohort_in_memory(args: argparse.Namespace, animals: list[str]) -> int:
             "This animal is no longer training",
             "#16803A",
         )
+    for animal in complete_animals - deceased_animals:
+        existing = forecast_texts.get(animal)
+        if isinstance(existing, tuple):
+            counts_line = str(existing[0]).split("; remaining:", 1)[0]
+        else:
+            counts_line = "Training counts unavailable"
+        forecast_texts[animal] = (counts_line, "COMPLETE", "#16803A")
     print(f"Loading cohort once: {len(frame):,} rows from {data_dir}")
     rendered = 0
     page_paths = []
@@ -443,6 +411,7 @@ def run_cohort_in_memory(args: argparse.Namespace, animals: list[str]) -> int:
         timeline = make_forecast_timeline(
             frame.loc[frame["animal"].isin(animals)], line=args.line,
             holiday_dates=holidays, deceased_animals=deceased_animals,
+            complete_animals=complete_animals,
         )
         if timeline is not None:
             timeline_pdf = Path(temp_dir) / "timeline.pdf"

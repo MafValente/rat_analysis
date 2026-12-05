@@ -307,3 +307,131 @@ def forecast_training_completion(
         rows.append(row)
 
     return pd.DataFrame(rows)
+
+
+def resolve_forecast_baselines(
+    forecast_input: pd.DataFrame,
+    current_forecast: pd.DataFrame,
+    *,
+    baseline_date,
+    baseline_path=None,
+    requirements=None,
+    holiday_dates=None,
+) -> pd.DataFrame:
+    """Return one immutable comparison forecast per animal.
+
+    Existing animals are reconstructed from sessions available on or before
+    ``baseline_date``.  Animals first seen after that date receive a baseline
+    from their first run and retain it in ``baseline_path``.  The path is a
+    separate local CSV so the detailed forecast history is never rewritten or
+    used as the current status source.
+    """
+    baseline_date = pd.Timestamp(baseline_date).normalize()
+    current = current_forecast.copy()
+    current["animal"] = current["animal"].astype(str).str.strip()
+
+    stored = pd.DataFrame()
+    if baseline_path is not None and Path(baseline_path).exists():
+        try:
+            stored = pd.read_csv(baseline_path)
+        except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError):
+            stored = pd.DataFrame()
+        if not stored.empty and "animal" in stored.columns:
+            stored["animal"] = stored["animal"].astype(str).str.strip()
+            stored["baseline_predicted_last_training_date"] = pd.to_datetime(
+                stored.get("baseline_predicted_last_training_date"),
+                errors="coerce", format="mixed",
+            )
+            stored = stored.drop_duplicates("animal", keep="first")
+
+    date_col = next(
+        (c for c in ("source_date", "session_date", "date") if c in forecast_input.columns),
+        None,
+    )
+    if date_col is not None:
+        dates = pd.to_datetime(forecast_input[date_col], errors="coerce", format="mixed").dt.normalize()
+        historical_input = forecast_input.loc[dates.le(baseline_date)].copy()
+    else:
+        historical_input = forecast_input.iloc[0:0].copy()
+
+    reconstructed = forecast_training_completion(
+        historical_input,
+        requirements=requirements,
+        holiday_dates=holiday_dates,
+        as_of_date=baseline_date,
+    ) if not historical_input.empty else pd.DataFrame()
+    if not reconstructed.empty:
+        reconstructed = reconstructed[["animal", "predicted_last_training_date", "remaining_sessions_total"]].copy()
+        reconstructed = reconstructed.rename(columns={
+            "predicted_last_training_date": "baseline_predicted_last_training_date",
+            "remaining_sessions_total": "baseline_remaining_sessions_total",
+        })
+
+    rows = []
+    for _, row in current.iterrows():
+        animal = str(row["animal"]).strip()
+        old = stored.loc[stored["animal"].eq(animal)] if not stored.empty else pd.DataFrame()
+        if not old.empty:
+            baseline_date_value = old.iloc[0].get("baseline_predicted_last_training_date", pd.NaT)
+            remaining_value = old.iloc[0].get("baseline_remaining_sessions_total", pd.NA)
+            source = old.iloc[0].get("baseline_source", "stored")
+        else:
+            rebuilt = reconstructed.loc[reconstructed["animal"].eq(animal)] if not reconstructed.empty else pd.DataFrame()
+            if not rebuilt.empty:
+                baseline_date_value = rebuilt.iloc[0]["baseline_predicted_last_training_date"]
+                remaining_value = rebuilt.iloc[0]["baseline_remaining_sessions_total"]
+                source = "reconstructed_to_baseline_date"
+            else:
+                # A genuinely new animal has no pre-baseline sessions.
+                baseline_date_value = row.get("predicted_last_training_date", pd.NaT)
+                remaining_value = row.get("remaining_sessions_total", pd.NA)
+                source = "first_run"
+        rows.append({
+            "animal": animal,
+            "baseline_date": baseline_date,
+            "baseline_predicted_last_training_date": baseline_date_value,
+            "baseline_remaining_sessions_total": remaining_value,
+            "baseline_source": source,
+        })
+
+    result = pd.DataFrame(rows)
+    if baseline_path is not None and not result.empty:
+        path = Path(baseline_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not stored.empty:
+            result = pd.concat([stored, result], ignore_index=True, sort=False)
+            result = result.drop_duplicates("animal", keep="first")
+        result.to_csv(path, index=False)
+    return result
+
+
+def compare_forecast_to_baseline(current_forecast: pd.DataFrame, baselines: pd.DataFrame) -> pd.DataFrame:
+    """Attach a fresh schedule status by comparing current dates to fixed baselines."""
+    out = current_forecast.copy()
+    out["animal"] = out["animal"].astype(str).str.strip()
+    base = baselines.copy()
+    base["animal"] = base["animal"].astype(str).str.strip()
+    out = out.merge(
+        base[["animal", "baseline_predicted_last_training_date"]],
+        on="animal", how="left",
+    )
+    out["baseline_predicted_last_training_date"] = pd.to_datetime(
+        out["baseline_predicted_last_training_date"], errors="coerce", format="mixed"
+    )
+    current_dates = pd.to_datetime(out["predicted_last_training_date"], errors="coerce", format="mixed")
+    remaining = pd.to_numeric(out.get("remaining_sessions_total"), errors="coerce")
+    statuses = []
+    for new_date, old_date, remaining_value in zip(current_dates, out["baseline_predicted_last_training_date"], remaining):
+        if pd.notna(remaining_value) and remaining_value <= 0:
+            statuses.append("COMPLETE")
+        elif pd.isna(old_date) or pd.isna(new_date):
+            statuses.append("baseline")
+        elif new_date < old_date:
+            statuses.append("ahead")
+        elif new_date > old_date:
+            statuses.append("behind")
+        else:
+            statuses.append("on schedule")
+    out["forecast_status"] = statuses
+    out["previous_predicted_last_training_date"] = out["baseline_predicted_last_training_date"]
+    return out

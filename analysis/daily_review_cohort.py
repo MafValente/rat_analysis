@@ -48,6 +48,7 @@ def make_forecast_timeline(
     holiday_dates,
     requirements=DEFAULT_TRAINING_REQUIREMENTS,
     deceased_animals: set[str] | None = None,
+    complete_animals: set[str] | None = None,
 ):
     """Return the Notebook 6-style observed/projected session timeline."""
     if df.empty or "animal" not in df.columns:
@@ -74,6 +75,7 @@ def make_forecast_timeline(
     names = {1: "Type 1 at level 16", 2: "Type 2", 23: "Type 23"}
     holidays = {pd.Timestamp(x).normalize() for x in (holiday_dates or [])}
     deceased_animals = {str(a).strip() for a in (deceased_animals or set())}
+    complete_animals = {str(a).strip() for a in (complete_animals or set())}
     fig, ax = plt.subplots(figsize=(16, max(7, .34 * len(forecasts) + 2)))
     for i, row in forecasts.iterrows():
         animal = row["animal"]
@@ -87,7 +89,7 @@ def make_forecast_timeline(
                 ax.barh(i, .82, left=mdates.date2num(item["date"]), height=.58,
                         color=observed_color, alpha=.98)
         for key, typ in (("type1_level16", 1), ("type2", 2), ("type23", 23)):
-            if animal in deceased_animals:
+            if animal in deceased_animals or animal in complete_animals:
                 continue
             n = pd.to_numeric(row.get(f"{key}_remaining"), errors="coerce")
             start = row.get(f"{key}_start_date")
@@ -100,7 +102,7 @@ def make_forecast_timeline(
                             color=colors[typ], alpha=.22)
                     made += 1
                 day += pd.Timedelta(days=1)
-        if animal not in deceased_animals and pd.to_numeric(row.get("remaining_sessions_total"), errors="coerce") == 0:
+        if animal not in deceased_animals and (animal in complete_animals or pd.to_numeric(row.get("remaining_sessions_total"), errors="coerce") == 0):
             last = pd.to_datetime(row.get("predicted_last_training_date"), errors="coerce")
             if pd.notna(last):
                 ax.text(mdates.date2num(last) + 1, i, "Complete", va="center")
